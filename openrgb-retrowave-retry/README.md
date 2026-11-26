@@ -8,8 +8,8 @@ Some USB RGB devices are not ready right after login. OpenRGB starts, does not s
 
 ## How it works
 
-1. Waits 3 seconds, then starts OpenRGB minimized to the tray with the profile.
-2. Watches OpenRGB's newest log in `~/.config/OpenRGB/logs/` until device detection completes.
+1. Waits 3 seconds, stops any OpenRGB that is already running, then starts OpenRGB minimized to the tray with the profile (`--noautoconnect`, so it does not attach to an OpenRGB server).
+2. Watches the log that this launch writes in `~/.config/OpenRGB/logs/` until device detection completes. Logs from earlier runs stay in that folder, so only a log written after the launch is considered.
 3. If the log mentions both expected devices, it is done.
 4. Otherwise it kills OpenRGB, waits, and tries again, up to 4 attempts. On the last attempt OpenRGB is left running so the devices that were detected stay lit.
 5. Each failed attempt is logged to the journal under the tag `openrgb-apply`.
