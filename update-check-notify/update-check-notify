@@ -1,6 +1,6 @@
 #!/bin/bash
 # Notify about pending pacman/AUR updates at most once per 24h.
-# Triggered hourly + 1min after boot by update-check-notify.timer;
+# Triggered 1min after login and hourly by update-check-notify.timer;
 # skips unless 24h have passed since the last successful check.
 
 stamp="${XDG_STATE_HOME:-$HOME/.local/state}/update-check-notify.last"
@@ -21,20 +21,26 @@ if pacman -Qqm >/dev/null 2>&1; then
   aur=$(timeout 60 yay -Qua 2>/dev/null)
 fi
 
-date +%s > "$stamp"
+mark_checked() { mkdir -p "${stamp%/*}" && date +%s > "$stamp"; }
 
 repo_n=$(grep -c . <<<"$repo")
 aur_n=$(grep -c . <<<"$aur")
 total=$((repo_n + aur_n))
-(( total == 0 )) && exit 0
+if (( total == 0 )); then
+  mark_checked
+  exit 0
+fi
 
 body="$repo_n repo"
 (( aur_n > 0 )) && body+=", $aur_n AUR"
 body+=" package update(s) available"
 
-action=$(notify-send -a "System Update" -i system-software-update -u critical \
-  -A default="Update now" "Updates available ($total)" "$body")
-
-if [[ $action == default ]]; then
-  omarchy-launch-floating-terminal-with-presentation omarchy-update
-fi
+# omarchy-notification-send posts the card and returns at once; the shell runs
+# the --exec command when the card is clicked (even after a shell restart), so
+# this service no longer stays running while the card is on screen. Stamp only
+# once the card was actually posted, so a failed post retries next hour.
+omarchy-notification-send -u critical -i system-software-update \
+  "Updates available ($total)" "$body" \
+  --exec omarchy-launch-floating-terminal-with-presentation omarchy-update \
+  || exit 1
+mark_checked

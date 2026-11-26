@@ -12,9 +12,9 @@ Omarchy's bar indicator only watches for new Omarchy releases, not ordinary syst
 
 - The timer fires 1 minute after login and then every hour. The script exits immediately unless 24 hours have passed since the last successful check, so a missed day is caught up as soon as you log in.
 - Repo updates come from `checkupdates` (from `pacman-contrib`), AUR updates from `yay -Qua`.
-- If the check fails (for example no network yet), the timestamp is not written, so it retries next hour.
+- If the check fails (for example no network yet), or the notification can't be posted, the timestamp is not written, so it retries next hour.
 - The notification uses **critical** urgency because that is the only level Omarchy's notification daemon keeps on screen; others disappear after a while.
-- The click action is named `default` because that is the action Omarchy's notifier triggers when you click the card.
+- It is sent with Omarchy's `omarchy-notification-send --exec`, which stores the click command on the card itself. The script exits as soon as the card is posted, so the hourly timer is never held up by a card left on screen, and the click still works after the Omarchy shell restarts.
 
 ## Install
 
