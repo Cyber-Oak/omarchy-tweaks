@@ -4,8 +4,8 @@ A systemd user timer that updates your **user-level** Flatpak apps once a day an
 
 ## How it works
 
-- `flatpak-update.service` runs `flatpak update --user --noninteractive -y`, then `flatpak uninstall --user --unused --noninteractive -y`.
-- `flatpak-update.timer` runs it 10 minutes after boot and daily after that, with up to 15 minutes of random delay. `Persistent=true` means a run missed while the PC was off happens at next boot.
+- `flatpak-update.service` waits up to 2 minutes for the network (until `dl.flathub.org` resolves; `network-online.target` does not exist for user units), then runs `flatpak update --user --noninteractive -y`, then `flatpak uninstall --user --unused --noninteractive -y`.
+- `flatpak-update.timer` runs it once a day (`OnCalendar=daily`, midnight) with up to 15 minutes of random delay. `Persistent=true` means a run missed while the PC was off, or while you were logged out, happens shortly after your next login.
 - It only touches the `--user` installation. If you install Flatpaks system-wide, change `--user` to `--system` (which needs root, so a system unit instead of a user unit).
 
 ## Context

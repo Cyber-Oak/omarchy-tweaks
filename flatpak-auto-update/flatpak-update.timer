@@ -2,8 +2,8 @@
 Description=Update user Flatpak apps daily
 
 [Timer]
-OnBootSec=10min
-OnUnitActiveSec=1d
+OnCalendar=daily
+# Run at the next login if the PC was off (or logged out) at the scheduled time.
 Persistent=true
 RandomizedDelaySec=15min
 

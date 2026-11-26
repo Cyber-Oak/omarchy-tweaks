@@ -1,9 +1,10 @@
 [Unit]
 Description=Update user Flatpak apps
-Wants=network-online.target
-After=network-online.target
+# network-online.target only exists in the system manager, not for user units,
+# so wait (up to 2 minutes) until Flathub's host resolves instead.
 
 [Service]
 Type=oneshot
+ExecStartPre=/bin/sh -c 'for i in $(seq 60); do getent hosts dl.flathub.org >/dev/null && exit 0; sleep 2; done; echo "no network after 2 minutes" >&2; exit 1'
 ExecStart=/usr/bin/flatpak update --user --noninteractive -y
 ExecStartPost=/usr/bin/flatpak uninstall --user --unused --noninteractive -y
