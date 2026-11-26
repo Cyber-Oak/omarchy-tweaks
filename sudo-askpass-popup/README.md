@@ -6,7 +6,7 @@ The password is handed back to sudo through a temporary named pipe (mode 600, in
 
 Pressing Esc or Ctrl-C, submitting an empty field, or closing the window hands sudo nothing: the helper exits at once and sudo stops with "no password was provided", without re-prompting. (PAM still logs that as one failed authentication for `pam_faillock`, as any abandoned sudo prompt is.) If the window never opens at all, the helper gives up after 180 seconds.
 
-This is useful because a stock Omarchy install has no polkit agent prompting for `pkexec`, so tools that cannot read a terminal (editors, AI coding agents, background scripts) otherwise have no way to ask for a password.
+This is useful because tools that cannot read a terminal (editors, AI coding agents, background scripts) otherwise have no way to ask for a sudo password. Omarchy 4.5 ships a polkit agent (`omarchy.polkit`), but that only answers `pkexec` and other polkit requests, not `sudo`.
 
 ## Install
 

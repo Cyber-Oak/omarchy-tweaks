@@ -43,3 +43,5 @@ hl.config({ misc = { on_focus_under_fullscreen = 0 } })
 ```
 
 Anything that opens while a game is fullscreen (Steam popups, dialogs) goes behind the game instead of knocking it out of fullscreen. Games in borderless-window mode (not true fullscreen) can still get windows tiled next to them.
+
+This setting is global, not limited to games: with any window fullscreen (a video, a browser), a newly opened window such as a file picker or a password prompt opens hidden behind it. Leave fullscreen to see it.

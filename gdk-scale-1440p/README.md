@@ -2,11 +2,11 @@
 
 ## Symptom
 
-GTK apps and XWayland apps (Bambu Studio was where I noticed it) look **double-size** on a 2560x1440 monitor running at scale 1.
+GTK apps (Bambu Studio, a GTK app running under XWayland, was where I noticed it) look **double-size** on a 2560x1440 monitor running at scale 1.
 
 ## Cause
 
-Omarchy sets `GDK_SCALE=2` by default, its HiDPI setting. On a 1440p monitor at scale 1 that doubles everything GTK and XWayland draw.
+Omarchy sets `GDK_SCALE=2` by default, its HiDPI setting. On a 1440p monitor at scale 1 that doubles everything GTK draws, whether the app runs natively on Wayland or under XWayland. Non-GTK apps (Qt, Wine) ignore `GDK_SCALE`.
 
 ## Fix
 
@@ -22,7 +22,11 @@ which feeds:
 hl.env("GDK_SCALE", tostring(omarchy_gdk_scale))
 ```
 
-**Apps must be fully relaunched** (or log out and back in) to pick up the new value. Already running apps keep the old scale.
+**Log out and back in** to apply it. Reloading Hyprland changes its own environment, but Omarchy hands the environment to systemd only once, at Hyprland startup, and apps started from the launcher get theirs from systemd. So relaunching an app alone still gives it `GDK_SCALE=2`. To avoid logging out, update systemd's copy and then relaunch the apps:
+
+```bash
+dbus-update-activation-environment --systemd GDK_SCALE=1
+```
 
 ## Check
 

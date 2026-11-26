@@ -25,5 +25,6 @@ end
 o.window("^(steam_app_.*|gamescope)$", { idle_inhibit = "focus" })
 
 -- Never let a new window knock a fullscreen game out of fullscreen. Anything
--- that opens (Steam popups, dialogs, screensaver) goes behind the game instead.
+-- that opens (Steam popups, dialogs) goes behind the game instead. This is
+-- global: it applies to every fullscreen window, not only games.
 hl.config({ misc = { on_focus_under_fullscreen = 0 } })
