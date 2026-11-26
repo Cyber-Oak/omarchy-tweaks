@@ -17,10 +17,12 @@ for _, name in ipairs({
   hl.device({ name = name, enabled = false })
 end
 
--- Block the idle screensaver while a game is open. Controller input doesn't
+-- Block the idle screensaver while a game has focus. Controller input doesn't
 -- reset Hyprland's idle timer, so after 5 min the screensaver terminal opened
 -- and tiled next to the game (Proton games: steam_app_*, plus gamescope).
-o.window("^(steam_app_.*|gamescope)$", { idle_inhibit = "always" })
+-- "focus", not "always": "always" also blocks the screensaver and auto-lock
+-- while the game sits unfocused on another workspace.
+o.window("^(steam_app_.*|gamescope)$", { idle_inhibit = "focus" })
 
 -- Never let a new window knock a fullscreen game out of fullscreen. Anything
 -- that opens (Steam popups, dialogs, screensaver) goes behind the game instead.

@@ -28,13 +28,13 @@ The wireless Puck dongle for the Steam Controller exposes four "keyboard" input 
 
 Steam Input keeps working, because Steam sends controller input through its own virtual devices. Side effect: with Steam closed, the controller can no longer act as a desktop keyboard/mouse ("lizard mode"). Check your device names with `hyprctl devices`.
 
-### Idle inhibit while a game is open
+### Idle inhibit while a game has focus
 
 ```lua
-o.window("^(steam_app_.*|gamescope)$", { idle_inhibit = "always" })
+o.window("^(steam_app_.*|gamescope)$", { idle_inhibit = "focus" })
 ```
 
-Controller input does not reset Hyprland's idle timer, so after a few minutes Omarchy's screensaver launched and its terminal windows tiled next to the game. This blocks idle while any Proton game window (`steam_app_*`) or gamescope is open. For a native Linux game, find its window class with `hyprctl clients` and add it to the pattern.
+Controller input does not reset Hyprland's idle timer, so after a few minutes Omarchy's screensaver launched and its terminal windows tiled next to the game. This blocks idle while a Proton game window (`steam_app_*`) or gamescope has focus, in fullscreen or borderless-window mode. Switch to another window and the screensaver and auto-lock work again. (`"always"` would keep blocking them as long as the game is open anywhere, even unfocused on another workspace: `hyprctl clients` shows `inhibitingIdle: true` for it there.) For a native Linux game, find its window class with `hyprctl clients` and add it to the pattern.
 
 ### New windows open behind fullscreen games
 
