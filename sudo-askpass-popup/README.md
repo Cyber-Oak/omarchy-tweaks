@@ -2,7 +2,9 @@
 
 A graphical sudo prompt for Omarchy. When a script or tool runs `sudo -A`, sudo calls the program named in `SUDO_ASKPASS` to get the password. This helper opens a small floating Omarchy terminal with a masked password field (using [gum](https://github.com/charmbracelet/gum), falling back to `read -s` if gum is missing).
 
-The password is handed back to sudo through a temporary named pipe (mode 600, in a private `mktemp -d` directory) that is deleted when the helper exits. It never touches the disk. If the window is closed without an answer, the helper gives up after 180 seconds.
+The password is handed back to sudo through a temporary named pipe (mode 600, in a private `mktemp -d` directory under `$XDG_RUNTIME_DIR`) that is deleted when the helper exits. It never touches the disk.
+
+Pressing Esc or Ctrl-C, submitting an empty field, or closing the window hands sudo nothing: the helper exits at once and sudo stops with "no password was provided", without re-prompting. (PAM still logs that as one failed authentication for `pam_faillock`, as any abandoned sudo prompt is.) If the window never opens at all, the helper gives up after 180 seconds.
 
 This is useful because a stock Omarchy install has no polkit agent prompting for `pkexec`, so tools that cannot read a terminal (editors, AI coding agents, background scripts) otherwise have no way to ask for a password.
 

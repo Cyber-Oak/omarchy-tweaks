@@ -1,23 +1,41 @@
 #!/bin/bash
 # SUDO_ASKPASS helper: pops up a floating terminal asking for the sudo password.
 # Usage: SUDO_ASKPASS=~/.local/bin/sudo-askpass-popup sudo -A <command>
+#
+# Cancelling (Esc / Ctrl-C), submitting an empty field, or closing the window
+# hands sudo nothing and exits 1, so sudo aborts with "no password was
+# provided" instead of counting a wrong password.
 
 prompt="${1:-Password:}"
-dir=$(mktemp -d)
+dir=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/sudo-askpass.XXXXXX") || exit 1
+reader=
+trap '[ -n "$reader" ] && kill "$reader" 2>/dev/null; rm -rf "$dir"' EXIT
+trap 'exit 1' INT TERM HUP
 fifo="$dir/pw"
-mkfifo -m 600 "$fifo"
-trap 'rm -rf "$dir"' EXIT
+mkfifo -m 600 "$fifo" || exit 1
 
+# The popup opens the pipe for writing before it asks, so when it exits for any
+# reason (answered, cancelled, window closed) the pipe closes and the read
+# below returns at once. It writes only a non-empty password. Nothing it starts
+# inherits the pipe (3>&-), so a lingering child cannot hold it open.
 setsid uwsm-app -- xdg-terminal-exec --app-id=org.omarchy.terminal --title="sudo password" -e bash -c '
+  exec 3>"$2" || exit 1
   echo "Authentication required."
   echo
   if command -v gum >/dev/null; then
-    pw=$(gum input --password --header "$1" --placeholder "")
+    pw=$(exec 3>&-; gum input --password --header="$1" --placeholder "") || exit 1
   else
-    read -rsp "$1 " pw
+    IFS= read -rsp "$1 " pw || exit 1
   fi
-  printf "%s\n" "$pw" > "$2"
+  [ -n "$pw" ] || exit 1
+  printf "%s\n" "$pw" >&3
 ' _ "$prompt" "$fifo" >/dev/null 2>&1 &
 
-# Give up if the window is closed without entering anything
-timeout 180 cat "$fifo"
+# The timeout only matters if the popup never starts (no writer ever opens the
+# pipe). The read builtin, unlike $(...), returns as soon as a trapped signal
+# arrives, so sudo can still interrupt the wait.
+exec 4< <(timeout 180 cat "$fifo")
+reader=$!
+IFS= read -r -u 4 pw || exit 1
+[ -n "$pw" ] || exit 1
+printf '%s\n' "$pw"
