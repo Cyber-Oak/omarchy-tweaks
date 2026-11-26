@@ -9,10 +9,11 @@ STEREO=output:analog-stereo+input:analog-stereo
 
 apply() {
   local state hp active want default
+  # Tab-separated: availability can contain spaces ("not available").
   state=$(pactl -f json list cards 2>/dev/null | jq -r --arg c "$CARD" \
-    '.[] | select(.name == $c) | "\(.ports["analog-output-headphones"].availability) \(.active_profile)"')
+    '.[] | select(.name == $c) | "\(.ports["analog-output-headphones"].availability // "")\t\(.active_profile // "")"')
   [ -z "$state" ] && return
-  read -r hp active <<<"$state"
+  IFS=$'\t' read -r hp active <<<"$state"
 
   if [ "$hp" = "available" ]; then want=$STEREO; else want=$SURROUND; fi
   [ "$active" = "$want" ] && return
