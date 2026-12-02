@@ -1,0 +1,18 @@
+[Unit]
+Description=Refresh Omarchy agent usage bars every 20 min, after login, and on catch-up
+
+[Timer]
+# Every 20 minutes on the clock (:00, :20, :40).
+OnCalendar=*:0/20
+# Missed while powered off / logged out: fire once as soon as the timer is
+# armed again at the next login.
+Persistent=true
+# And shortly after login. A healthy Persistent catch-up less than 2 min
+# earlier makes this one a no-op; a catch-up that ran before DNS/keyring were
+# ready does not stamp last-run (and schedules its own retry), so this run
+# still goes ahead.
+OnStartupSec=75s
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

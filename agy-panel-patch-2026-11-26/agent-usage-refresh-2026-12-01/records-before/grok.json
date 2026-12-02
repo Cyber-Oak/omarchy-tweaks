@@ -1,0 +1,72 @@
+{
+  "schemaVersion": 1,
+  "id": "grok",
+  "name": "Grok",
+  "updatedAt": "2026-12-01T20:32:02-05:00",
+  "ready": true,
+  "hasLocalStats": true,
+  "tierLabel": "SuperGrok",
+  "usageStatusText": "",
+  "limits": [
+    {
+      "label": "Weekly credits",
+      "percent": 0.05,
+      "resetsAt": "2026-12-04T15:22:24.003135+00:00"
+    }
+  ],
+  "todayPrompts": 1,
+  "todaySessions": 1,
+  "todayTotalTokens": 1924,
+  "todayTokensByModel": {
+    "grok-4.7": {
+      "inputTokens": 0,
+      "outputTokens": 1924,
+      "cacheReadInputTokens": 0,
+      "cacheCreationInputTokens": 0
+    }
+  },
+  "recentDays": [
+    {
+      "date": "2026-11-25",
+      "messageCount": 0
+    },
+    {
+      "date": "2026-11-26",
+      "messageCount": 0
+    },
+    {
+      "date": "2026-11-27",
+      "messageCount": 0
+    },
+    {
+      "date": "2026-11-28",
+      "messageCount": 0
+    },
+    {
+      "date": "2026-11-29",
+      "messageCount": 0
+    },
+    {
+      "date": "2026-11-30",
+      "messageCount": 0
+    },
+    {
+      "date": "2026-12-01",
+      "messageCount": 1924
+    }
+  ],
+  "totalPrompts": 1,
+  "totalSessions": 1,
+  "activeDays": 1,
+  "activeDates": [
+    "2026-12-01"
+  ],
+  "modelUsage": {
+    "grok-4.7": {
+      "inputTokens": 0,
+      "outputTokens": 1924,
+      "cacheReadInputTokens": 0,
+      "cacheCreationInputTokens": 0
+    }
+  }
+}

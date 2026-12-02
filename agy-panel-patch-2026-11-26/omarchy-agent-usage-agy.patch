@@ -1,0 +1,341 @@
+--- /usr/bin/omarchy-agent-usage-agy
++++ /usr/bin/omarchy-agent-usage-agy
+@@ -25,6 +25,7 @@
+ import os
+ import re
+ import shutil
++import signal
+ import sqlite3
+ import subprocess
+ import sys
+@@ -62,6 +63,17 @@
+ # How each source of a sign-in is named when it needs attention.
+ SOURCE_NAMES = {"agy": "`agy`", "omp": "omp", "pi": "pi", "opencode": "opencode"}
+ DEFAULT_CLOUD_CODE_URL = "https://daily-cloudcode-pa.googleapis.com"
++SESSION_BUCKET_ID = "gemini-5h"
++SESSION_WINDOW = "5h"
++WEEKLY_BUCKET_ID = "gemini-weekly"
++WEEKLY_WINDOW = "weekly"
++# Quota groups and buckets that must never be shown.
++EXCLUDED_WORDS = ("claude", "gpt", "anthropic", "openai")
++EXCLUDED_BUCKET_PREFIXES = ("3p",)
++KNOWN_BUCKETS = {SESSION_BUCKET_ID: SESSION_WINDOW, WEEKLY_BUCKET_ID: WEEKLY_WINDOW}
++AGY_USAGE_TIMEOUT_S = 25
++MAX_AGY_OUTPUT = 1_000_000
++MAX_JSON_CANDIDATES = 64
+ 
+ 
+ def app_root():
+@@ -271,7 +283,8 @@
+ 
+ def reset_of(bucket):
+   parsed = parse_time(bucket.get("resetTime") or bucket.get("reset_time"))
+-  return parsed.isoformat() if parsed else ""
++  # agy reports the Unix epoch for a window that has not started.
++  return parsed.isoformat() if parsed and parsed.year >= 2000 else ""
+ 
+ 
+ # The quota summary is asked for the project the plan's answer names, as agy
+@@ -288,13 +301,91 @@
+   return data.get(key) is None or isinstance(data[key], list)
+ 
+ 
+-# The Gemini group's 5-hour and weekly buckets are the plan's own limits; the
+-# other groups (Claude and GPT models) are scoped allowances, shown once
+-# they have been touched. An answer that lists its buckets without groups
+-# lists the Gemini ones. An answer of another shape (not an object, an error,
+-# groups or the Gemini buckets that aren't a list) is None, a failed check
+-# rather than a plan without quotas; another group's buckets of the wrong
+-# shape skip that group.
++def _excluded(*texts):
++  for text in texts:
++    if isinstance(text, str) and any(word in text.lower() for word in EXCLUDED_WORDS):
++      return True
++  return False
++
++
++def is_gemini_group(group):
++  name = group.get("name") or group.get("displayName")
++  if not isinstance(name, str) or "gemini" not in name.lower():
++    return False
++  return not _excluded(name)
++
++
++def _is_bucket(bucket, want_id):
++  want_window = KNOWN_BUCKETS[want_id]
++  bucket_id = bucket.get("id") or bucket.get("bucketId")
++  if not isinstance(bucket_id, str):
++    return False
++  lowered = bucket_id.strip().lower()
++  if lowered.startswith(EXCLUDED_BUCKET_PREFIXES) or _excluded(
++    bucket_id, bucket.get("name"), bucket.get("displayName")
++  ):
++    return False
++  window = bucket.get("window")
++  if window is not None and (not isinstance(window, str) or window.strip().lower() != want_window):
++    # An explicit window that doesn't match is never this bucket.
++    return False
++  if lowered == want_id:
++    return True
++  if lowered in KNOWN_BUCKETS:
++    # The other known bucket id never stands in for this one.
++    return False
++  # Accept a renamed id only if it is clearly this Gemini window.
++  return lowered.startswith("gemini") and window is not None
++
++
++def is_session_bucket(bucket):
++  return _is_bucket(bucket, SESSION_BUCKET_ID)
++
++
++def is_weekly_bucket(bucket):
++  return _is_bucket(bucket, WEEKLY_BUCKET_ID)
++
++
++def _find_gemini_bucket(groups, matches):
++  for group in groups:
++    if not isinstance(group, dict) or not is_gemini_group(group):
++      continue
++    buckets = group.get("buckets")
++    if not isinstance(buckets, list):
++      continue
++    for bucket in buckets:
++      if isinstance(bucket, dict) and matches(bucket):
++        return bucket
++  return None
++
++
++def _gemini_used(bucket):
++  if not isinstance(bucket, dict) or bucket.get("disabled") is True:
++    return None
++  remaining = bucket.get("remaining_fraction")
++  if remaining is None:
++    remaining = bucket.get("remainingFraction")
++  if isinstance(remaining, bool) or not isinstance(remaining, (int, float)):
++    return None
++  remaining = float(remaining)
++  if not math.isfinite(remaining) or remaining < 0.0 or remaining > 1.0:
++    return None
++  return round(1.0 - remaining, 4)
++
++
++def _gemini_bucket_limit(bucket, label, title):
++  percent = _gemini_used(bucket)
++  if percent is None:
++    return None
++  return {"label": label, "title": title, "percent": percent, "resetsAt": reset_of(bucket)}
++
++
++# Only the Gemini group's 5-hour (gemini-5h) and weekly (gemini-weekly)
++# buckets are reported. Each meter lives or dies by its own bucket; a bucket
++# with a missing or invalid remaining_fraction is dropped (never shown as
++# 100% used), no numbers are borrowed across buckets, third-party (3p /
++# Claude / GPT) groups are always excluded, and without a valid Session
++# bucket no meters are emitted at all.
+ def extract_limits(data):
+   if not isinstance(data, dict) or "error" in data or not listed(data, "groups") or not listed(data, "buckets"):
+     return None
+@@ -303,38 +394,142 @@
+     groups = [{"displayName": "Gemini", "buckets": data["buckets"]}]
+   if not groups:
+     return []
+-  gemini = next((g for g in groups if "gemini" in str(g.get("displayName") or "").lower()), groups[0])
+-  if not listed(gemini, "buckets"):
++  gemini_groups = [g for g in groups if is_gemini_group(g)]
++  if any(not listed(g, "buckets") for g in gemini_groups):
+     return None
+ 
+-  limits = []
+-  session = weekly = None
+-  for bucket in gemini.get("buckets") or []:
+-    if not isinstance(bucket, dict) or used(bucket) is None:
+-      continue
+-    window = str(bucket.get("window") or "").lower()
+-    bucket_id = str(bucket.get("bucketId") or "").lower()
+-    name = str(bucket.get("displayName") or "").lower()
+-    if window == "5h" or "5h" in bucket_id or "five" in name:
+-      session = bucket
+-    elif window == "weekly" or "weekly" in bucket_id or "week" in name:
+-      weekly = bucket
+-  if session:
+-    limits.append({"label": "Session (5-hour)", "title": "Session", "percent": used(session), "resetsAt": reset_of(session)})
+-  if weekly:
+-    limits.append({"label": "Weekly (7-day)", "title": "Weekly", "percent": used(weekly), "resetsAt": reset_of(weekly)})
++  session_bucket = _find_gemini_bucket(gemini_groups, is_session_bucket)
++  session = _gemini_bucket_limit(session_bucket, "Session (5-hour)", "Session") if session_bucket else None
++  if not session:
++    return []
++  weekly_bucket = _find_gemini_bucket(gemini_groups, is_weekly_bucket)
++  weekly = _gemini_bucket_limit(weekly_bucket, "Weekly (7-day)", "Weekly") if weekly_bucket else None
++  return [session, weekly] if weekly else [session]
++
++
++def agy_binary():
++  candidates = [
++    shutil.which("agy"),
++    str(Path.home() / ".local" / "share" / "mise" / "installs" / "antigravity-cli" / "latest" / "agy"),
++    str(Path.home() / ".local" / "share" / "mise" / "shims" / "agy"),
++    str(Path.home() / ".local" / "bin" / "agy"),
++  ]
++  for path in candidates:
++    if path and os.path.isfile(path) and os.access(path, os.X_OK):
++      return path
++  return None
++
++
++def clean_agy_env():
++  env = dict(os.environ)
++  # When launched from inside an agy session, don't attach to that session.
++  for key in list(env):
++    if key.startswith("ANTIGRAVITY_"):
++      del env[key]
++  return env
+ 
+-  for group in groups:
+-    if group is gemini:
++
++def parse_agy_payload(text):
++  try:
++    payload = json.loads(text)
++    if isinstance(payload, dict):
++      return payload
++  except ValueError:
++    pass
++  decoder = json.JSONDecoder()
++  fallback = None
++  start = text.find("{")
++  tries = 0
++  while start != -1 and tries < MAX_JSON_CANDIDATES:
++    tries += 1
++    try:
++      payload, end = decoder.raw_decode(text, start)
++    except ValueError:
++      start = text.find("{", start + 1)
+       continue
+-    group_name = str(group.get("displayName") or "").strip()
+-    short = "Claude/GPT" if "claude" in group_name.lower() else (group_name or "3P")
+-    buckets = group.get("buckets")
+-    for bucket in buckets if isinstance(buckets, list) else []:
+-      if isinstance(bucket, dict) and (used(bucket) or 0) > 0:
+-        title = f"{short} {'Weekly' if 'week' in str(bucket.get('window') or '').lower() else 'Session'}"
+-        limits.append({"label": title, "title": title, "percent": used(bucket), "resetsAt": reset_of(bucket)})
+-  return limits
++    if isinstance(payload, dict):
++      if "status" in payload or "command" in payload:
++        return payload
++      if fallback is None:
++        fallback = payload
++    start = text.find("{", end)
++  return fallback
++
++
++def agy_cli_limits():
++  binary = agy_binary()
++  if not binary:
++    return None
++  args = [binary, "-p", "/usage", "--output-format", "json", "--log-file", os.devnull]
++  try:
++    proc = subprocess.Popen(
++      args,
++      stdin=subprocess.DEVNULL,
++      stdout=subprocess.PIPE,
++      stderr=subprocess.PIPE,
++      cwd=str(Path.home()),
++      env=clean_agy_env(),
++      start_new_session=True,
++    )
++  except OSError:
++    return None
++  with proc:
++    try:
++      stdout, _ = proc.communicate(timeout=AGY_USAGE_TIMEOUT_S)
++    except subprocess.TimeoutExpired:
++      try:
++        os.killpg(proc.pid, signal.SIGKILL)
++      except OSError:
++        pass
++      try:
++        proc.communicate(timeout=5)
++      except subprocess.TimeoutExpired:
++        pass
++      return None
++    except BaseException:
++      try:
++        os.killpg(proc.pid, signal.SIGKILL)
++      except OSError:
++        pass
++      raise
++  if len(stdout) > MAX_AGY_OUTPUT:
++    return None
++  payload = parse_agy_payload(stdout.decode("utf-8", "replace"))
++  if not isinstance(payload, dict) or payload.get("status") != "SUCCESS":
++    return None
++  command = payload.get("command")
++  data = command.get("data") if isinstance(command, dict) else None
++  if not isinstance(data, dict) or not isinstance(data.get("groups"), list):
++    return None
++  return extract_limits(data)
++
++
++def extract_gemini_session(data):
++  if not isinstance(data, dict) or "error" in data:
++    return None
++  candidates = []
++  buckets = data.get("buckets")
++  if isinstance(buckets, list):
++    for bucket in buckets:
++      if isinstance(bucket, dict) and "gemini" in str(bucket.get("modelId") or bucket.get("model_id") or "").lower():
++        pct = _gemini_used(bucket)
++        if pct is not None:
++          candidates.append((pct, reset_of(bucket)))
++  models = data.get("models")
++  if not candidates and isinstance(models, dict):
++    for model_id, info in models.items():
++      if not isinstance(info, dict):
++        continue
++      name = f"{model_id} {info.get('displayName') or ''}".lower()
++      quota = info.get("quotaInfo") or info.get("quota_info")
++      if "gemini" in name and isinstance(quota, dict):
++        pct = _gemini_used(quota)
++        if pct is not None:
++          candidates.append((pct, reset_of(quota)))
++  if not candidates:
++    return None
++  percent, resets_at = max(candidates, key=lambda item: (item[0], bool(item[1])))
++  return {"label": "Session (5-hour)", "title": "Session", "percent": percent, "resetsAt": resets_at}
+ 
+ 
+ # The bearer token goes wherever CLOUD_CODE_URL points, so a destination
+@@ -422,9 +617,31 @@
+     try:
+       assist = post("loadCodeAssist", entry["accessToken"])
+       tier = extract_tier(assist)
+-      limits = extract_limits(post("retrieveUserQuotaSummary", entry["accessToken"], project_body(assist)))
++      body = project_body(assist)
++      limits = extract_limits(post("retrieveUserQuotaSummary", entry["accessToken"], body))
+       if limits is None:
+         raise HttpError()
++      has_session = any(item.get("title") == "Session" for item in limits)
++      has_weekly = any(item.get("title") == "Weekly" for item in limits)
++      if entry["source"] == "agy" and not (has_session and has_weekly):
++        cli_limits = agy_cli_limits()
++        if cli_limits:
++          by_title = {item["title"]: item for item in limits}
++          for item in cli_limits:
++            by_title.setdefault(item["title"], item)
++          limits = [by_title[t] for t in ("Session", "Weekly") if t in by_title]
++      if not any(item.get("title") == "Session" for item in limits):
++        fallback = None
++        for endpoint in ("retrieveUserQuota", "fetchAvailableModels"):
++          try:
++            fallback = extract_gemini_session(post(endpoint, entry["accessToken"], body))
++          except HttpError as err:
++            if err.status in (401, 403):
++              raise
++            continue
++          if fallback:
++            break
++        limits = [fallback] if fallback else []
+     except HttpError as error:
+       # A refused sign-in gives way to the next one; any other status is
+       # Google answering for every sign-in alike.

@@ -1,0 +1,15 @@
+[Unit]
+Description=Refresh Omarchy agent usage bars (token keep-alive + stock + extras collectors)
+Documentation=file://%h/.local/bin/agent-usage-refresh
+# No ordering on graphical-session.target: without Wants= it would not delay
+# a run started at user-manager startup anyway. Readiness (DNS, keyring) is
+# checked by the script, which retries a degraded run on its own.
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/agent-usage-refresh
+Nice=10
+IOSchedulingClass=idle
+# Covers the script's 240 s lock wait + 60 s DNS wait + keep-alive CLIs
+# (3 x <=65 s) + collectors (extras update-all caps each at 90 s).
+TimeoutStartSec=12min

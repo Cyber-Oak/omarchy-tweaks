@@ -1,0 +1,94 @@
+{
+  "activeDates": [
+    "2026-10-18",
+    "2026-11-02",
+    "2026-11-04",
+    "2026-11-05",
+    "2026-11-11",
+    "2026-11-13",
+    "2026-11-19",
+    "2026-11-20",
+    "2026-11-21",
+    "2026-11-22",
+    "2026-11-26",
+    "2026-12-01"
+  ],
+  "activeDays": 12,
+  "authHelpText": "",
+  "hasLocalStats": true,
+  "hasPromptStats": true,
+  "id": "claude-enhanced",
+  "limits": [
+    {
+      "label": "Session (5-hour)",
+      "percent": 0.08,
+      "resetsAt": "2026-12-02T06:10:00.410585+00:00"
+    },
+    {
+      "label": "Weekly (7-day)",
+      "percent": 0.25,
+      "resetsAt": "2026-12-07T16:00:00.410604+00:00"
+    }
+  ],
+  "limitsFetchedAt": 1796175381454,
+  "limitsStale": false,
+  "modelUsage": {
+    "claude-haiku-5-5": {
+      "cacheCreationInputTokens": 142410,
+      "cacheReadInputTokens": 41150,
+      "inputTokens": 61147,
+      "outputTokens": 19219
+    },
+    "claude-opus-5-5": {
+      "cacheCreationInputTokens": 1673200,
+      "cacheReadInputTokens": 79930732,
+      "inputTokens": 16697,
+      "outputTokens": 512475
+    }
+  },
+  "name": "Claude",
+  "ready": true,
+  "recentDays": [
+    {
+      "date": "2026-11-25",
+      "messageCount": 0
+    },
+    {
+      "date": "2026-11-26",
+      "messageCount": 53023875
+    },
+    {
+      "date": "2026-11-27",
+      "messageCount": 0
+    },
+    {
+      "date": "2026-11-28",
+      "messageCount": 0
+    },
+    {
+      "date": "2026-11-29",
+      "messageCount": 0
+    },
+    {
+      "date": "2026-11-30",
+      "messageCount": 0
+    },
+    {
+      "date": "2026-12-01",
+      "messageCount": 2071845
+    }
+  ],
+  "schemaVersion": 1,
+  "tierLabel": "Pro",
+  "todayPrompts": 2,
+  "todaySessions": 2,
+  "todayTokensByModel": {
+    "claude-haiku-5-5": 2614,
+    "claude-opus-5-5": 2069231
+  },
+  "todayTotalTokens": 2071845,
+  "totalPrompts": 51,
+  "totalSessions": 24,
+  "updatedAt": "2026-12-02T01:36:21.454694+00:00",
+  "usageStatusText": ""
+}

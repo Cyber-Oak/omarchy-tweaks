@@ -1,0 +1,407 @@
+--- /home/cyberoak/Work/agy-panel-patch-2026-11-26/agent-usage-refresh-2026-12-01/files/agent-usage-refresh	2026-12-01 20:40:13.278201305 -0500
++++ /home/cyberoak/.local/bin/agent-usage-refresh	2026-12-01 21:45:39.734820772 -0500
+@@ -20,6 +20,12 @@
+ #     (omarchy-agent-usage-update --except <providers disabled in shell.json>).
+ #  3. Runs the agent-usage-extras plugin collectors (claude-enhanced, ...).
+ #
++# A run whose environment was not ready (no DNS yet, or the agy sign-in that
++# was readable before is not readable now, e.g. keyring still locked right
++# after login) is "degraded": it does not stamp last-run (so it never
++# suppresses the delayed login run) and schedules its own retry in
++# RETRY_SEC, at most MAX_RETRIES times per boot.
++#
+ # Collector extraction/filtering logic is not touched. Usage:
+ #   agent-usage-refresh [--force]   (--force: skip min-gap guard, pass
+ #                                    --force to collectors)
+@@ -38,46 +44,68 @@
+ MIN_GAP_SEC=${AGENT_USAGE_REFRESH_MIN_GAP:-120}    # login run + Persistent catch-up collapse to one
+ MARGIN_SEC=${AGENT_USAGE_TOKEN_MARGIN:-300}        # renew tokens lapsing within 5 min
+ COOLDOWN_SEC=${AGENT_USAGE_KEEPALIVE_COOLDOWN:-600} # per-provider keep-alive attempt cooldown
++RETRY_SEC=${AGENT_USAGE_REFRESH_RETRY:-90}         # retry delay after a degraded run
++MAX_RETRIES=${AGENT_USAGE_REFRESH_MAX_RETRIES:-5}  # degraded retries per boot
++DNS_WAIT_SEC=${AGENT_USAGE_REFRESH_DNS_WAIT:-60}
+ mkdir -p "$STATE_DIR" "$EXTRAS_CACHE"
+ 
+ force=false
+ [[ ${1:-} == --force ]] && force=true
+ 
+ log() { printf '%s\n' "$*"; }
++isnum() { [[ ${1:-} =~ ^[0-9]+$ ]]; }
+ 
+ # Earliest future access-token expiry (epoch s) among renewable sign-ins; a
+ # one-shot follow-up refresh is scheduled just after it (see end of script).
++# Each provider notes exactly one value: its expiry as it stands after any
++# renewal, so a renewed token never leaves its old expiry behind.
+ next_expiry=0
+-note_expiry() { (( $1 > $(date +%s) )) && (( next_expiry == 0 || $1 < next_expiry )) && next_expiry=$1; return 0; }
++note_expiry() { isnum "${1:-}" || return 0; (( $1 > $(date +%s) )) && (( next_expiry == 0 || $1 < next_expiry )) && next_expiry=$1; return 0; }
++
++# Reasons this run's environment was not ready (see header).
++degraded=()
++degrade() { degraded+=("$1"); log "$1"; }
+ 
+ exec 8>"$STATE_DIR/lock"
+-if ! flock -w 300 8; then
++# Stays well inside the service's TimeoutStartSec (12 min): 240 s lock wait +
++# 60 s DNS wait + keep-alive CLIs (≤ 3 × 65 s) + collectors.
++if ! flock -w 240 8; then
+   log "another refresh still running; skipping"
+   exit 0
+ fi
+ 
+ now=$(date +%s)
+ last=$(cat "$STATE_DIR/last-run" 2>/dev/null || echo 0)
+-[[ $last =~ ^[0-9]+$ ]] || last=0
++isnum "$last" || last=0
+ if ! $force && (( now - last < MIN_GAP_SEC && now >= last )); then
+   log "last refresh $((now - last))s ago (< ${MIN_GAP_SEC}s); skipping"
+   exit 0
+ fi
+ 
+-# Right after login the network may not be up yet: wait up to 60 s for DNS.
+-for _ in $(seq 1 30); do
+-  getent hosts cloudcode-pa.googleapis.com >/dev/null 2>&1 && break
++# Right after login the network may not be up yet: wait for DNS.
++net_ok=false
++for (( i = 0; i <= DNS_WAIT_SEC; i += 2 )); do
++  getent hosts cloudcode-pa.googleapis.com >/dev/null 2>&1 && { net_ok=true; break; }
+   sleep 2
+ done
++$net_ok || degrade "network: DNS not resolving after ${DNS_WAIT_SEC}s"
++now=$(date +%s)
+ 
+ # ---------------------------------------------------------- token keep-alive
+ 
+-cooldown_ok() { # <name>
+-  local f="$STATE_DIR/keepalive-$1" t
+-  t=$(cat "$f" 2>/dev/null || echo 0); [[ $t =~ ^[0-9]+$ ]] || t=0
+-  (( now - t >= COOLDOWN_SEC || now < t ))
++# keepalive-<name> holds "<attempt-epoch> <token-expiry-at-attempt>".
++# A provider gets one attempt per COOLDOWN_SEC, except that an attempt made
++# before its token lapsed (some CLIs only renew a lapsed token) never blocks
++# the first attempt after it has actually lapsed.
++cooldown_ok() { # <name> <current-expiry-epoch>
++  local t=0 texp=0
++  read -r t texp 2>/dev/null <"$STATE_DIR/keepalive-$1"
++  isnum "$t" || t=0; isnum "$texp" || texp=0
++  (( now < t || now - t >= COOLDOWN_SEC )) && return 0
++  (( t < texp && now >= $2 )) && return 0
++  return 1
+ }
+-stamp_attempt() { date +%s >"$STATE_DIR/keepalive-$1"; }
++stamp_attempt() { printf '%s %s\n' "$now" "$2" >"$STATE_DIR/keepalive-$1"; }
+ 
+ iso_epoch() { [[ -n $1 && $1 != null ]] && date -d "$1" +%s 2>/dev/null; }
+ 
+@@ -93,70 +121,98 @@
+ }
+ 
+ keepalive_agy() {
+-  local exp has new bin
+-  read -r exp has < <(agy_expiry) || { log "agy: no sign-in found"; return; }
+-  (( has == 1 )) && note_expiry "$exp"
+-  if (( exp > now + MARGIN_SEC )); then log "agy: token valid for $(( (exp - now) / 60 )) min"; return; fi
+-  (( has == 1 )) || { log "agy: token lapsed and no refresh token; sign-in needed"; return; }
+-  cooldown_ok agy || { log "agy: token lapsed; keep-alive in cooldown"; return; }
++  local exp=0 has=0 new=0 bin
++  if ! read -r exp has < <(agy_expiry); then
++    # Readable on an earlier run but not now: most likely the keyring is not
++    # unlocked yet (login); retry instead of treating it as signed out.
++    if [[ -f $STATE_DIR/seen-agy ]]; then degrade "agy: sign-in not readable (keyring not ready?)"
++    else log "agy: no sign-in found"; fi
++    return
++  fi
++  touch "$STATE_DIR/seen-agy"
++  isnum "$exp" || exp=0; [[ $has == 1 ]] || has=0
++  if (( exp > now + MARGIN_SEC )); then
++    log "agy: token valid for $(( (exp - now) / 60 )) min"; (( has )) && note_expiry "$exp"; return
++  fi
++  (( has )) || { log "agy: token lapsed and no refresh token; sign-in needed"; return; }
++  cooldown_ok agy "$exp" || { log "agy: token lapsed; keep-alive in cooldown"; note_expiry "$exp"; return; }
+   bin=$(command -v agy || echo "$HOME/.local/share/mise/installs/antigravity-cli/latest/agy")
+   [[ -x $bin ]] || { log "agy: CLI not found"; return; }
+-  stamp_attempt agy
++  stamp_attempt agy "$exp"
+   (cd "$HOME" && timeout -k 5 60 "$bin" -p /usage --output-format json --log-file /dev/null </dev/null >/dev/null 2>&1)
+-  read -r new _ < <(agy_expiry)
+-  note_expiry "$new"
+-  if (( new > exp )); then log "agy: token renewed (valid $(( (new - $(date +%s)) / 60 )) min)"
+-  else log "agy: keep-alive ran but token not renewed"; fi
++  read -r new _ < <(agy_expiry) || new=0
++  isnum "$new" || new=0
++  if (( new > exp )); then log "agy: token renewed (valid $(( (new - $(date +%s)) / 60 )) min)"; note_expiry "$new"
++  else log "agy: keep-alive ran but token not renewed"; note_expiry "$exp"; fi
+ }
+ 
+ keepalive_grok() {
+-  local f="$HOME/.grok/auth.json" exp new has
++  local f="$HOME/.grok/auth.json" exp=0 new=0 has=0
+   [[ -f $f ]] || { log "grok: no sign-in found"; return; }
+   exp=$(iso_epoch "$(jq -r 'to_entries[0].value.expires_at // empty' "$f" 2>/dev/null)" || echo 0)
+   has=$(jq -r 'if ((to_entries[0].value.refresh_token // "") | length) > 0 then 1 else 0 end' "$f" 2>/dev/null)
+-  [[ $has == 1 ]] && note_expiry "$exp"
+-  if (( exp > now + MARGIN_SEC )); then log "grok: token valid for $(( (exp - now) / 60 )) min"; return; fi
+-  [[ $has == 1 ]] || { log "grok: token lapsed and no refresh token; sign-in needed"; return; }
+-  cooldown_ok grok || { log "grok: token lapsed; keep-alive in cooldown"; return; }
++  isnum "$exp" || exp=0; [[ $has == 1 ]] || has=0
++  if (( exp > now + MARGIN_SEC )); then
++    log "grok: token valid for $(( (exp - now) / 60 )) min"; (( has )) && note_expiry "$exp"; return
++  fi
++  (( has )) || { log "grok: token lapsed and no refresh token; sign-in needed"; return; }
++  cooldown_ok grok "$exp" || { log "grok: token lapsed; keep-alive in cooldown"; note_expiry "$exp"; return; }
+   command -v grok >/dev/null || { log "grok: CLI not found"; return; }
+-  stamp_attempt grok
++  stamp_attempt grok "$exp"
+   (cd "$HOME" && timeout -k 5 45 grok models </dev/null >/dev/null 2>&1)
+   new=$(iso_epoch "$(jq -r 'to_entries[0].value.expires_at // empty' "$f" 2>/dev/null)" || echo 0)
+-  note_expiry "$new"
+-  if (( new > exp )); then log "grok: token renewed (valid $(( (new - $(date +%s)) / 60 )) min)"
+-  else log "grok: keep-alive ran but token not renewed"; fi
++  isnum "$new" || new=0
++  if (( new > exp )); then log "grok: token renewed (valid $(( (new - $(date +%s)) / 60 )) min)"; note_expiry "$new"
++  else log "grok: keep-alive ran but token not renewed"; note_expiry "$exp"; fi
+ }
+ 
+ keepalive_claude() {
+-  local f="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/.credentials.json" exp rexp has new now_ms
++  local f="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/.credentials.json" exp=0 rexp=0 has=0 new=0 now_ms
+   [[ -f $f ]] || { log "claude: no sign-in found"; return; }
+-  read -r exp rexp has < <(jq -r '(.claudeAiOauth // {}) | [(.expiresAt // 0), (.refreshTokenExpiresAt // 0), (if ((.refreshToken // "") | length) > 0 then 1 else 0 end)] | @tsv' "$f" 2>/dev/null)
+-  [[ $exp =~ ^[0-9]+$ && $rexp =~ ^[0-9]+$ ]] || { log "claude: unreadable credentials"; return; }
++  read -r exp rexp has < <(jq -r '(.claudeAiOauth // {}) | [(.expiresAt // 0), (.refreshTokenExpiresAt // 0), (if ((.refreshToken // "") | length) > 0 then 1 else 0 end)] | @tsv' "$f" 2>/dev/null) || true
++  isnum "$exp" && isnum "$rexp" || { log "claude: unreadable credentials"; return; }
++  [[ $has == 1 ]] || has=0
+   now_ms=$((now * 1000))
+-  [[ $has == 1 ]] && note_expiry $((exp / 1000))
+-  if (( exp > now_ms + MARGIN_SEC * 1000 )); then log "claude: token valid for $(( (exp - now_ms) / 60000 )) min"; return; fi
+-  [[ $has == 1 ]] && (( rexp == 0 || rexp > now_ms )) || { log "claude: refresh token missing/expired; sign-in needed"; return; }
++  if (( exp > now_ms + MARGIN_SEC * 1000 )); then
++    log "claude: token valid for $(( (exp - now_ms) / 60000 )) min"; (( has )) && note_expiry $((exp / 1000)); return
++  fi
++  (( has )) && (( rexp == 0 || rexp > now_ms )) || { log "claude: refresh token missing/expired; sign-in needed"; return; }
+   [[ -x $EXTRAS/bin/claude-auth-touch ]] || { log "claude: claude-auth-touch not found"; return; }
+   # Share the extras plugin's own lock + cooldown file so the two never both
+   # start Claude Code at once.
+   exec 9>"$EXTRAS_CACHE/claude-refresh.lock"
+-  if ! flock -n 9; then log "claude: another refresh attempt holds the lock"; exec 9>&-; return; fi
+-  local lastms
++  if ! flock -n 9; then log "claude: another refresh attempt holds the lock"; exec 9>&-; note_expiry $((exp / 1000)); return; fi
++  local lastms t=0 texp=0
+   lastms=$(jq -r '.attemptedAtMs // 0' "$EXTRAS_CACHE/claude-refresh-attempt.json" 2>/dev/null || echo 0)
+-  [[ $lastms =~ ^[0-9]+$ ]] || lastms=0
++  isnum "$lastms" || lastms=0
++  read -r t texp 2>/dev/null <"$STATE_DIR/keepalive-claude"; isnum "$t" || t=0; isnum "$texp" || texp=0
+   if (( now_ms - lastms < COOLDOWN_SEC * 1000 && now_ms >= lastms )); then
+-    log "claude: token lapsed; keep-alive in cooldown"; exec 9>&-; return
++    # Same pre-expiry exemption as cooldown_ok, but only when the last attempt
++    # on record was ours (the extras wrapper may have made its own).
++    if ! (( lastms / 1000 == t && t < texp && now >= exp / 1000 )); then
++      log "claude: token lapsed; keep-alive in cooldown"; exec 9>&-; note_expiry $((exp / 1000)); return
++    fi
+   fi
+   printf '{"attemptedAtMs":%s}\n' "$now_ms" >"$EXTRAS_CACHE/claude-refresh-attempt.json"
+-  CLAUDE_AUTH_TOUCH_TIMEOUT_SEC=20 timeout -k 5 40 "$EXTRAS/bin/claude-auth-touch" </dev/null >/dev/null 2>&1
++  stamp_attempt claude $((exp / 1000))
++  # An API key in the environment would make Claude Code skip its OAuth sign-in.
++  env -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN CLAUDE_AUTH_TOUCH_TIMEOUT_SEC=20 \
++    timeout -k 5 40 "$EXTRAS/bin/claude-auth-touch" </dev/null >/dev/null 2>&1
+   exec 9>&-
+   new=$(jq -r '.claudeAiOauth.expiresAt // 0' "$f" 2>/dev/null || echo 0)
+-  [[ $new =~ ^[0-9]+$ ]] && note_expiry $((new / 1000))
+-  if [[ $new =~ ^[0-9]+$ ]] && (( new > exp )); then log "claude: token renewed (valid $(( (new - $(date +%s%3N)) / 60000 )) min)"
+-  else log "claude: keep-alive ran but token not renewed"; fi
++  isnum "$new" || new=0
++  if (( new > exp )); then log "claude: token renewed (valid $(( (new - $(date +%s%3N)) / 60000 )) min)"; note_expiry $((new / 1000))
++  else log "claude: keep-alive ran but token not renewed"; note_expiry $((exp / 1000)); fi
+ }
+ 
+-[[ ${AGENT_USAGE_KEEPALIVE:-1} == 1 ]] && { keepalive_agy; keepalive_grok; keepalive_claude; }
++if [[ ${AGENT_USAGE_KEEPALIVE:-1} == 1 ]]; then
++  if $net_ok; then
++    keepalive_agy; keepalive_grok; keepalive_claude
++  else
++    # Offline renewal attempts would only burn each provider's cooldown.
++    log "keep-alive skipped: no network"
++  fi
++fi
+ 
+ # --------------------------------------------------------------- collectors
+ 
+@@ -176,22 +232,48 @@
+   bash "$EXTRAS/bin/update-all" "${flags[@]}" || log "extras: update-all failed"
+ fi
+ 
+-date +%s >"$STATE_DIR/last-run"
++# ------------------------------------------------------------ follow-up runs
++
++# One pending follow-up at a time (a follow-up run may schedule the next).
++schedule_followup() { # <seconds> <description>
++  command -v systemd-run >/dev/null || return 1
++  systemctl --user stop 'agent-usage-refresh-followup-*.timer' >/dev/null 2>&1
++  systemd-run --user --quiet --collect --unit="agent-usage-refresh-followup-$(date +%s%N)" --on-active="$1s" \
++    --timer-property=AccuracySec=5s --description="$2" \
++    "$HOME/.local/bin/agent-usage-refresh" 2>/dev/null
++}
++
++retry_file="$STATE_DIR/degraded-retries"
++boot=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo unknown)
++retry_scheduled=false
++if (( ${#degraded[@]} )); then
++  # Not stamping last-run keeps the delayed login run (OnStartupSec) from
++  # being skipped by the min-gap guard after this one.
++  read -r rboot n 2>/dev/null <"$retry_file"; isnum "${n:-}" || n=0
++  [[ ${rboot:-} == "$boot" ]] || n=0
++  n=$((n + 1)); printf '%s %s\n' "$boot" "$n" >"$retry_file"
++  if (( n <= MAX_RETRIES )) && schedule_followup "$RETRY_SEC" "Agent usage refresh retry (environment not ready)"; then
++    retry_scheduled=true
++    log "degraded run ($n/$MAX_RETRIES this boot): retry in ${RETRY_SEC}s; last-run not stamped"
++  else
++    log "degraded run ($n this boot): no more retries until the next timer tick"
++    # A sign-in that stays unreadable for a whole retry chain is gone, not late.
++    (( n >= MAX_RETRIES )) && rm -f "$STATE_DIR/seen-agy"
++  fi
++else
++  rm -f "$retry_file"
++  date +%s >"$STATE_DIR/last-run"
++fi
+ 
+-# Follow-up: a token lapsing before the next 20-min tick would leave its bar
+-# "Limits paused" until then (agy's lasts only ~1h and is never renewed
+-# early). Schedule one extra run ~30 s after the earliest expiry instead.
+-if (( next_expiry > 0 )); then
++# A token lapsing before the next 20-min tick would leave its bar "Limits
++# paused" until then (agy's lasts only ~1h). Schedule one extra run ~30 s
++# after the earliest expiry instead.
++if ! $retry_scheduled && (( next_expiry > 0 )); then
+   wait_s=$(( next_expiry - $(date +%s) + 30 ))
+   (( wait_s > 0 && wait_s <= MIN_GAP_SEC )) && wait_s=$(( MIN_GAP_SEC + 5 ))
+-  if (( wait_s > MIN_GAP_SEC && wait_s < 1200 )) && command -v systemd-run >/dev/null; then
+-    # One pending follow-up at a time (a follow-up run may schedule the next).
+-    systemctl --user stop 'agent-usage-refresh-followup-*.timer' >/dev/null 2>&1
+-    if systemd-run --user --quiet --collect --unit="agent-usage-refresh-followup-$(date +%s)" --on-active="${wait_s}s" \
+-         --timer-property=AccuracySec=5s --description="Agent usage refresh after token expiry" \
+-         "$HOME/.local/bin/agent-usage-refresh" 2>/dev/null; then
+-      log "follow-up refresh scheduled in ${wait_s}s (token expiry at $(date -d @"$next_expiry" +%H:%M:%S))"
+-    fi
++  if (( wait_s > MIN_GAP_SEC && wait_s < 1200 )) \
++     && schedule_followup "$wait_s" "Agent usage refresh after token expiry"; then
++    log "follow-up refresh scheduled in ${wait_s}s (token expiry at $(date -d @"$next_expiry" +%H:%M:%S))"
+   fi
+ fi
+ 
+--- /home/cyberoak/Work/agy-panel-patch-2026-11-26/agent-usage-refresh-2026-12-01/files/agent-usage-retain	2026-12-01 20:38:08.532348151 -0500
++++ /home/cyberoak/.local/bin/agent-usage-retain	2026-12-01 21:46:00.261360105 -0500
+@@ -16,14 +16,22 @@
+   * A live record (limitsStale false, not touched by this guard) with meters
+     is remembered per window in ~/.local/state/agent-usage-retain/<id>.json
+     (percent, resetsAt, fetched-at).
+-  * A record with ready=true that lacks a window remembered here gets that
+-    window back, exactly as last measured, with its true reset time. A
++  * A record of a signed-in provider that lacks a window remembered here
++    gets that window back, exactly as last measured, with its true reset time. A
+     window whose reset has since passed comes back at 0% with no reset time
+     (renewed, next reset unknown), the same rule Omarchy's LimitsCache uses.
+     The record is then marked limitsStale=true with limitsFetchedAt = the
+     oldest measurement shown, so the panel says "Last updated <age> ago"
+     and nothing poses as live. authHelpText names the kept windows.
+-  * Memory older than 8 days (past any weekly window) is not used.
++  * Signed in means: ready=true, a real limitsFetchedAt (> 0) and not
++    "Waiting for auth". With no access token the stock collectors either
++    keep their own per-account last-good limits or, when they have none,
++    write limits [] with limitsFetchedAt 0 on purpose; such records are
++    left alone. A record whose tierLabel differs from the remembered one
++    (a different plan, so likely a different account) is left alone too.
++  * Memory has no age limit (after days off a weekly window has long reset
++    and comes back as 0% with no reset time); a newer live answer replaces
++    it window by window.
+ Values are never invented or adjusted beyond that. Collector logic is not
+ touched; the guard only rewrites a record file atomically, and only if that
+ file was not replaced meanwhile.
+@@ -44,12 +52,17 @@
+ STATE = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+ USAGE_DIR = STATE / "omarchy/agents/usage"
+ MEMORY_DIR = STATE / "agent-usage-retain"
+-MAX_AGE_MS = 8 * 24 * 3600 * 1000
+ MARK = "retainedLimits"  # field this guard adds to records it repaired
+ 
+ 
+-def now_ms() -> int:
+-  return int(time.time() * 1000)
++def as_ms(value) -> int:
++  """A positive epoch-ms number, or 0 (bools and junk count as 0)."""
++  if isinstance(value, bool) or not isinstance(value, (int, float)):
++    return 0
++  try:
++    return max(0, int(value))
++  except (ValueError, OverflowError):
++    return 0
+ 
+ 
+ def read_json(path: Path):
+@@ -111,12 +124,13 @@
+   #    answer keeps its earlier measurement).
+   #    Only stock-shaped records (they carry limitsFetchedAt) count; a foreign
+   #    writer's labels could differ and would come back as duplicate meters.
+-  fetched = record.get("limitsFetchedAt")
+-  live = (bool(limits) and record.get("limitsStale") is not True and MARK not in record
+-          and isinstance(fetched, (int, float)) and not isinstance(fetched, bool) and fetched > 0)
++  fetched = as_ms(record.get("limitsFetchedAt"))
++  live = bool(limits) and record.get("limitsStale") is not True and MARK not in record and fetched > 0
+   if live:
+-    fetched = int(fetched)
+-    windows = dict(memory["windows"])
++    # A different plan is most likely a different account: start over
++    # rather than mix its windows with the previous account's.
++    old_tier, new_tier = str(memory.get("tierLabel") or ""), str(record.get("tierLabel") or "")
++    windows = {} if old_tier and new_tier and old_tier != new_tier else dict(memory["windows"])
+     for w in limits:
+       if isinstance(w, dict) and w.get("label"):
+         windows[str(w["label"])] = {"window": w, "fetchedAtMs": fetched}
+@@ -125,24 +139,30 @@
+       memory = {"windows": windows, "tierLabel": tier}
+       write_atomic(mem_path, memory)
+ 
+-  # 2. Fill windows missing from a record of a signed-in provider.
+-  if record.get("ready") is not True or "limitsFetchedAt" not in record or not memory["windows"]:
+-    return "live, remembered" if live else "nothing to do"
++  # 2. Fill windows missing from a record of a signed-in provider (see the
++  #    module docstring for what counts as signed in).
++  idle = "live, remembered" if live else "nothing to do"
++  if record.get("ready") is not True or not memory["windows"]:
++    return idle
++  if fetched <= 0 or str(record.get("usageStatusText") or "") == "Waiting for auth":
++    return "signed out / no limits of its own; left alone"
++  tier, kept_tier = str(record.get("tierLabel") or ""), str(memory.get("tierLabel") or "")
++  if tier and kept_tier and tier != kept_tier:
++    return f"plan changed ({kept_tier} -> {tier}); left alone"
+   present = {str(w.get("label")) for w in limits if isinstance(w, dict)}
+-  cutoff = now_ms() - MAX_AGE_MS
+   restored, fetched_times = [], []
+   for label, kept in memory["windows"].items():
+     if label in present or not isinstance(kept, dict):
+       continue
+-    fetched = int(kept.get("fetchedAtMs") or 0)
++    kept_at = as_ms(kept.get("fetchedAtMs"))
+     window = kept.get("window")
+-    if fetched < cutoff or not isinstance(window, dict):
++    if kept_at <= 0 or not isinstance(window, dict):
+       continue
+     window = dict(window)
+     if elapsed(str(window.get("resetsAt") or "")):
+       window.update(percent=0.0, resetsAt="")
+     restored.append(window)
+-    fetched_times.append(fetched)
++    fetched_times.append(kept_at)
+   if not restored:
+     return "live, remembered; nothing missing" if live else "nothing missing"
+ 
+@@ -150,8 +170,7 @@
+   order = list(memory["windows"].keys())
+   merged = limits + restored
+   merged.sort(key=lambda w: order.index(str(w.get("label"))) if str(w.get("label")) in order else len(order))
+-  prior = record.get("limitsFetchedAt")
+-  times = fetched_times + ([int(prior)] if limits and isinstance(prior, (int, float)) and prior > 0 else [])
++  times = fetched_times + ([fetched] if limits else [])
+   labels = [str(w.get("label")) for w in restored]
+   note = f"{', '.join(labels)} kept from the last good check ({fmt_age(min(fetched_times))}); the latest check did not return {'it' if len(labels) == 1 else 'them'}."
+   record.update(limits=merged, limitsStale=True, limitsFetchedAt=min(times))

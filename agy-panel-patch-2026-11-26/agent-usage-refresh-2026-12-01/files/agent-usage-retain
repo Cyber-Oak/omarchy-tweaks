@@ -1,0 +1,231 @@
+#!/usr/bin/python3 -I
+"""agent-usage-retain: last-good meter retention for the Omarchy agent bars.
+
+Triggered by ~/.config/systemd/user/agent-usage-retain.path whenever
+agy.json, claude-enhanced.json or grok.json in
+~/.local/state/omarchy/agents/usage/ is rewritten (by the panel's own
+refresh, the extras plugin, or agent-usage-refresh).
+
+The stock collectors already keep their last good limits through a failed
+check or a lapsed token (marked limitsStale). This guards the gaps where a
+record still lands with meters missing: a collector answering "successfully"
+with no windows (which also overwrites its own LimitsCache with []), or a
+window dropping out of an otherwise good answer.
+
+For each record:
+  * A live record (limitsStale false, not touched by this guard) with meters
+    is remembered per window in ~/.local/state/agent-usage-retain/<id>.json
+    (percent, resetsAt, fetched-at).
+  * A record of a signed-in provider that lacks a window remembered here
+    gets that window back, exactly as last measured, with its true reset time. A
+    window whose reset has since passed comes back at 0% with no reset time
+    (renewed, next reset unknown), the same rule Omarchy's LimitsCache uses.
+    The record is then marked limitsStale=true with limitsFetchedAt = the
+    oldest measurement shown, so the panel says "Last updated <age> ago"
+    and nothing poses as live. authHelpText names the kept windows.
+  * Signed in means: ready=true, a real limitsFetchedAt (> 0) and not
+    "Waiting for auth". With no access token the stock collectors either
+    keep their own per-account last-good limits or, when they have none,
+    write limits [] with limitsFetchedAt 0 on purpose; such records are
+    left alone. A record whose tierLabel differs from the remembered one
+    (a different plan, so likely a different account) is left alone too.
+  * Memory has no age limit (after days off a weekly window has long reset
+    and comes back as 0% with no reset time); a newer live answer replaces
+    it window by window.
+Values are never invented or adjusted beyond that. Collector logic is not
+touched; the guard only rewrites a record file atomically, and only if that
+file was not replaced meanwhile.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import sys
+import tempfile
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+IDS = ("agy", "claude-enhanced", "grok")
+STATE = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+USAGE_DIR = STATE / "omarchy/agents/usage"
+MEMORY_DIR = STATE / "agent-usage-retain"
+MARK = "retainedLimits"  # field this guard adds to records it repaired
+
+
+def as_ms(value) -> int:
+  """A positive epoch-ms number, or 0 (bools and junk count as 0)."""
+  if isinstance(value, bool) or not isinstance(value, (int, float)):
+    return 0
+  try:
+    return max(0, int(value))
+  except (ValueError, OverflowError):
+    return 0
+
+
+def read_json(path: Path):
+  try:
+    with open(path, encoding="utf-8") as fh:
+      return json.load(fh)
+  except Exception:
+    return None
+
+
+def write_atomic(path: Path, data, mode=0o600) -> None:
+  fd, tmp = tempfile.mkstemp(prefix=f".{path.stem}.retain.", dir=path.parent)
+  try:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+      json.dump(data, fh, separators=(",", ":"))
+      fh.write("\n")
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+  except Exception:
+    try:
+      os.unlink(tmp)
+    except OSError:
+      pass
+    raise
+
+
+def elapsed(resets_at: str) -> bool:
+  if not resets_at:
+    return False
+  try:
+    t = datetime.fromisoformat(resets_at.replace("Z", "+00:00"))
+  except ValueError:
+    return False
+  if t.tzinfo is None:
+    t = t.replace(tzinfo=timezone.utc)
+  return t <= datetime.now(timezone.utc)
+
+
+def fmt_age(ms: int) -> str:
+  return datetime.fromtimestamp(ms / 1000).astimezone().strftime("%a %H:%M")
+
+
+def process(agent: str) -> str:
+  path = USAGE_DIR / f"{agent}.json"
+  try:
+    st = path.stat()
+  except FileNotFoundError:
+    return "no record"
+  record = read_json(path)
+  if not isinstance(record, dict):
+    return "unreadable record"
+  limits = record.get("limits") if isinstance(record.get("limits"), list) else []
+  mem_path = MEMORY_DIR / f"{agent}.json"
+  memory = read_json(mem_path)
+  if not isinstance(memory, dict) or not isinstance(memory.get("windows"), dict):
+    memory = {"windows": {}}
+
+  # 1. Remember live answers, window by window (a window missing from this
+  #    answer keeps its earlier measurement).
+  #    Only stock-shaped records (they carry limitsFetchedAt) count; a foreign
+  #    writer's labels could differ and would come back as duplicate meters.
+  fetched = as_ms(record.get("limitsFetchedAt"))
+  live = bool(limits) and record.get("limitsStale") is not True and MARK not in record and fetched > 0
+  if live:
+    # A different plan is most likely a different account: start over
+    # rather than mix its windows with the previous account's.
+    old_tier, new_tier = str(memory.get("tierLabel") or ""), str(record.get("tierLabel") or "")
+    windows = {} if old_tier and new_tier and old_tier != new_tier else dict(memory["windows"])
+    for w in limits:
+      if isinstance(w, dict) and w.get("label"):
+        windows[str(w["label"])] = {"window": w, "fetchedAtMs": fetched}
+    tier = record.get("tierLabel") or memory.get("tierLabel") or ""
+    if windows != memory["windows"] or tier != memory.get("tierLabel"):
+      memory = {"windows": windows, "tierLabel": tier}
+      write_atomic(mem_path, memory)
+
+  # 2. Fill windows missing from a record of a signed-in provider (see the
+  #    module docstring for what counts as signed in).
+  idle = "live, remembered" if live else "nothing to do"
+  if record.get("ready") is not True or not memory["windows"]:
+    return idle
+  if fetched <= 0 or str(record.get("usageStatusText") or "") == "Waiting for auth":
+    return "signed out / no limits of its own; left alone"
+  tier, kept_tier = str(record.get("tierLabel") or ""), str(memory.get("tierLabel") or "")
+  if tier and kept_tier and tier != kept_tier:
+    return f"plan changed ({kept_tier} -> {tier}); left alone"
+  present = {str(w.get("label")) for w in limits if isinstance(w, dict)}
+  restored, fetched_times = [], []
+  for label, kept in memory["windows"].items():
+    if label in present or not isinstance(kept, dict):
+      continue
+    kept_at = as_ms(kept.get("fetchedAtMs"))
+    window = kept.get("window")
+    if kept_at <= 0 or not isinstance(window, dict):
+      continue
+    window = dict(window)
+    if elapsed(str(window.get("resetsAt") or "")):
+      window.update(percent=0.0, resetsAt="")
+    restored.append(window)
+    fetched_times.append(kept_at)
+  if not restored:
+    return "live, remembered; nothing missing" if live else "nothing missing"
+
+  # Keep the remembered window order.
+  order = list(memory["windows"].keys())
+  merged = limits + restored
+  merged.sort(key=lambda w: order.index(str(w.get("label"))) if str(w.get("label")) in order else len(order))
+  times = fetched_times + ([fetched] if limits else [])
+  labels = [str(w.get("label")) for w in restored]
+  note = f"{', '.join(labels)} kept from the last good check ({fmt_age(min(fetched_times))}); the latest check did not return {'it' if len(labels) == 1 else 'them'}."
+  record.update(limits=merged, limitsStale=True, limitsFetchedAt=min(times))
+  record[MARK] = labels
+  if not record.get("tierLabel") and memory.get("tierLabel"):
+    record["tierLabel"] = memory["tierLabel"]
+  status = str(record.get("usageStatusText") or "")
+  if status.endswith("limits unavailable"):
+    record["usageStatusText"] = ""  # stock clears this too when it has kept limits
+  help_text = str(record.get("authHelpText") or "")
+  record["authHelpText"] = (help_text + " " + note).strip() if note not in help_text else help_text
+
+  # Don't clobber a record another writer replaced while we worked.
+  try:
+    st2 = path.stat()
+  except FileNotFoundError:
+    return "record vanished"
+  if (st2.st_ino, st2.st_mtime_ns, st2.st_size) != (st.st_ino, st.st_mtime_ns, st.st_size):
+    return "record replaced meanwhile; will re-check"
+  write_atomic(path, record, st.st_mode & 0o777)
+  return f"restored {labels}"
+
+
+def main() -> int:
+  MEMORY_DIR.mkdir(parents=True, exist_ok=True)
+  with open(MEMORY_DIR / "lock", "w") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    # A write landing while we run would not re-trigger the path unit, so
+    # loop until every watched file is unchanged across a pass (bounded).
+    for _ in range(5):
+      before = {a: _sig(a) for a in IDS}
+      for agent in IDS:
+        try:
+          print(f"{agent}: {process(agent)}")
+        except Exception as exc:
+          print(f"{agent}: error {exc!r}", file=sys.stderr)
+      time.sleep(1)
+      after = {a: _sig(a) for a in IDS}
+      if all(after[a] == before[a] or _ours(a) for a in IDS):
+        break
+  return 0
+
+
+def _sig(agent):
+  try:
+    st = (USAGE_DIR / f"{agent}.json").stat()
+    return (st.st_ino, st.st_mtime_ns, st.st_size)
+  except FileNotFoundError:
+    return None
+
+
+def _ours(agent) -> bool:
+  rec = read_json(USAGE_DIR / f"{agent}.json")
+  return isinstance(rec, dict) and MARK in rec
+
+
+if __name__ == "__main__":
+  sys.exit(main())

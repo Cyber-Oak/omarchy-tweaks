@@ -1,0 +1,286 @@
+#!/bin/bash
+# agent-usage-refresh — scheduled refresh of the Omarchy agent usage bars.
+#
+# Run by ~/.config/systemd/user/agent-usage-refresh.{service,timer}
+# (every 20 min, ~1 min after login, Persistent catch-up after time off).
+#
+#  1. Token keep-alive: each subscription keeps a short-lived OAuth access
+#     token (agy ~1h, grok ~6h, Claude ~8h). The stock collectors never
+#     refresh tokens; once one lapses they show the last limits as stale
+#     ("Limits paused") until that CLI runs again. So when a token has lapsed
+#     (or is about to) while its refresh token is valid, ask the provider's
+#     own CLI to renew it through a read-only, no-model command:
+#       agy    : agy -p /usage --output-format json   (0 turns; the same call
+#                the agy collector itself makes)
+#       grok   : grok models                          (lists models and exits)
+#       claude : agent-usage-extras/bin/claude-auth-touch (Claude Code /status
+#                in a PTY; the extras plugin's own refresh helper)
+#     Never touches refresh tokens or credential files directly.
+#  2. Runs the stock collectors exactly as the panel does
+#     (omarchy-agent-usage-update --except <providers disabled in shell.json>).
+#  3. Runs the agent-usage-extras plugin collectors (claude-enhanced, ...).
+#
+# A run whose environment was not ready (no DNS yet, or the agy sign-in that
+# was readable before is not readable now, e.g. keyring still locked right
+# after login) is "degraded": it does not stamp last-run (so it never
+# suppresses the delayed login run) and schedules its own retry in
+# RETRY_SEC, at most MAX_RETRIES times per boot.
+#
+# Collector extraction/filtering logic is not touched. Usage:
+#   agent-usage-refresh [--force]   (--force: skip min-gap guard, pass
+#                                    --force to collectors)
+
+set -uo pipefail
+
+export PATH="/usr/share/omarchy/bin:$HOME/.local/share/mise/command-wrappers/bin:$HOME/.local/share/mise/shims:$HOME/.local/bin:$PATH"
+export OMARCHY_PATH="${OMARCHY_PATH:-/usr/share/omarchy}"
+# Never attach to an agy session this may have been started from.
+while IFS= read -r v; do unset "$v"; done < <(compgen -e | grep '^ANTIGRAVITY_' || true)
+
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/agent-usage-refresh"
+EXTRAS="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/plugins/io.github.hancengiz.agent-usage-extras"
+EXTRAS_CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/omarchy-agent-usage-extras"
+SHELL_JSON="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/shell.json"
+MIN_GAP_SEC=${AGENT_USAGE_REFRESH_MIN_GAP:-120}    # login run + Persistent catch-up collapse to one
+MARGIN_SEC=${AGENT_USAGE_TOKEN_MARGIN:-300}        # renew tokens lapsing within 5 min
+COOLDOWN_SEC=${AGENT_USAGE_KEEPALIVE_COOLDOWN:-600} # per-provider keep-alive attempt cooldown
+RETRY_SEC=${AGENT_USAGE_REFRESH_RETRY:-90}         # retry delay after a degraded run
+MAX_RETRIES=${AGENT_USAGE_REFRESH_MAX_RETRIES:-5}  # degraded retries per boot
+DNS_WAIT_SEC=${AGENT_USAGE_REFRESH_DNS_WAIT:-60}
+mkdir -p "$STATE_DIR" "$EXTRAS_CACHE"
+
+force=false
+[[ ${1:-} == --force ]] && force=true
+
+log() { printf '%s\n' "$*"; }
+isnum() { [[ ${1:-} =~ ^[0-9]+$ ]]; }
+
+# Earliest future access-token expiry (epoch s) among renewable sign-ins; a
+# one-shot follow-up refresh is scheduled just after it (see end of script).
+# Each provider notes exactly one value: its expiry as it stands after any
+# renewal, so a renewed token never leaves its old expiry behind.
+next_expiry=0
+note_expiry() { isnum "${1:-}" || return 0; (( $1 > $(date +%s) )) && (( next_expiry == 0 || $1 < next_expiry )) && next_expiry=$1; return 0; }
+
+# Reasons this run's environment was not ready (see header).
+degraded=()
+degrade() { degraded+=("$1"); log "$1"; }
+
+exec 8>"$STATE_DIR/lock"
+# Stays well inside the service's TimeoutStartSec (12 min): 240 s lock wait +
+# 60 s DNS wait + keep-alive CLIs (≤ 3 × 65 s) + collectors.
+if ! flock -w 240 8; then
+  log "another refresh still running; skipping"
+  exit 0
+fi
+
+now=$(date +%s)
+last=$(cat "$STATE_DIR/last-run" 2>/dev/null || echo 0)
+isnum "$last" || last=0
+if ! $force && (( now - last < MIN_GAP_SEC && now >= last )); then
+  log "last refresh $((now - last))s ago (< ${MIN_GAP_SEC}s); skipping"
+  exit 0
+fi
+
+# Right after login the network may not be up yet: wait for DNS.
+net_ok=false
+for (( i = 0; i <= DNS_WAIT_SEC; i += 2 )); do
+  getent hosts cloudcode-pa.googleapis.com >/dev/null 2>&1 && { net_ok=true; break; }
+  sleep 2
+done
+$net_ok || degrade "network: DNS not resolving after ${DNS_WAIT_SEC}s"
+now=$(date +%s)
+
+# ---------------------------------------------------------- token keep-alive
+
+# keepalive-<name> holds "<attempt-epoch> <token-expiry-at-attempt>".
+# A provider gets one attempt per COOLDOWN_SEC, except that an attempt made
+# before its token lapsed (some CLIs only renew a lapsed token) never blocks
+# the first attempt after it has actually lapsed.
+cooldown_ok() { # <name> <current-expiry-epoch>
+  local t=0 texp=0
+  read -r t texp 2>/dev/null <"$STATE_DIR/keepalive-$1"
+  isnum "$t" || t=0; isnum "$texp" || texp=0
+  (( now < t || now - t >= COOLDOWN_SEC )) && return 0
+  (( t < texp && now >= $2 )) && return 0
+  return 1
+}
+stamp_attempt() { printf '%s %s\n' "$now" "$2" >"$STATE_DIR/keepalive-$1"; }
+
+iso_epoch() { [[ -n $1 && $1 != null ]] && date -d "$1" +%s 2>/dev/null; }
+
+agy_expiry() { # prints "<expiry-epoch> <has-refresh 0|1>"; no secrets printed
+  local raw
+  raw=$(timeout 3 secret-tool lookup service gemini username antigravity 2>/dev/null)
+  [[ -n $raw ]] || raw=$(cat "$HOME/.gemini/antigravity-cli/antigravity-oauth-token" 2>/dev/null)
+  [[ -n $raw ]] || return 1
+  local exp has
+  exp=$(jq -r '.token.expiry // .expiry // empty' <<<"$raw" 2>/dev/null) || return 1
+  has=$(jq -r 'if ((.token.refresh_token // .refresh_token // "") | length) > 0 then 1 else 0 end' <<<"$raw" 2>/dev/null)
+  printf '%s %s\n' "$(iso_epoch "$exp" || echo 0)" "${has:-0}"
+}
+
+keepalive_agy() {
+  local exp=0 has=0 new=0 bin
+  if ! read -r exp has < <(agy_expiry); then
+    # Readable on an earlier run but not now: most likely the keyring is not
+    # unlocked yet (login); retry instead of treating it as signed out.
+    if [[ -f $STATE_DIR/seen-agy ]]; then degrade "agy: sign-in not readable (keyring not ready?)"
+    else log "agy: no sign-in found"; fi
+    return
+  fi
+  touch "$STATE_DIR/seen-agy"
+  isnum "$exp" || exp=0; [[ $has == 1 ]] || has=0
+  if (( exp > now + MARGIN_SEC )); then
+    log "agy: token valid for $(( (exp - now) / 60 )) min"; (( has )) && note_expiry "$exp"; return
+  fi
+  (( has )) || { log "agy: token lapsed and no refresh token; sign-in needed"; return; }
+  cooldown_ok agy "$exp" || { log "agy: token lapsed; keep-alive in cooldown"; note_expiry "$exp"; return; }
+  bin=$(command -v agy || echo "$HOME/.local/share/mise/installs/antigravity-cli/latest/agy")
+  [[ -x $bin ]] || { log "agy: CLI not found"; return; }
+  stamp_attempt agy "$exp"
+  (cd "$HOME" && timeout -k 5 60 "$bin" -p /usage --output-format json --log-file /dev/null </dev/null >/dev/null 2>&1)
+  read -r new _ < <(agy_expiry) || new=0
+  isnum "$new" || new=0
+  if (( new > exp )); then log "agy: token renewed (valid $(( (new - $(date +%s)) / 60 )) min)"; note_expiry "$new"
+  else log "agy: keep-alive ran but token not renewed"; note_expiry "$exp"; fi
+}
+
+keepalive_grok() {
+  local f="$HOME/.grok/auth.json" exp=0 new=0 has=0
+  [[ -f $f ]] || { log "grok: no sign-in found"; return; }
+  exp=$(iso_epoch "$(jq -r 'to_entries[0].value.expires_at // empty' "$f" 2>/dev/null)" || echo 0)
+  has=$(jq -r 'if ((to_entries[0].value.refresh_token // "") | length) > 0 then 1 else 0 end' "$f" 2>/dev/null)
+  isnum "$exp" || exp=0; [[ $has == 1 ]] || has=0
+  if (( exp > now + MARGIN_SEC )); then
+    log "grok: token valid for $(( (exp - now) / 60 )) min"; (( has )) && note_expiry "$exp"; return
+  fi
+  (( has )) || { log "grok: token lapsed and no refresh token; sign-in needed"; return; }
+  cooldown_ok grok "$exp" || { log "grok: token lapsed; keep-alive in cooldown"; note_expiry "$exp"; return; }
+  command -v grok >/dev/null || { log "grok: CLI not found"; return; }
+  stamp_attempt grok "$exp"
+  (cd "$HOME" && timeout -k 5 45 grok models </dev/null >/dev/null 2>&1)
+  new=$(iso_epoch "$(jq -r 'to_entries[0].value.expires_at // empty' "$f" 2>/dev/null)" || echo 0)
+  isnum "$new" || new=0
+  if (( new > exp )); then log "grok: token renewed (valid $(( (new - $(date +%s)) / 60 )) min)"; note_expiry "$new"
+  else log "grok: keep-alive ran but token not renewed"; note_expiry "$exp"; fi
+}
+
+keepalive_claude() {
+  local f="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/.credentials.json" exp=0 rexp=0 has=0 new=0 now_ms
+  [[ -f $f ]] || { log "claude: no sign-in found"; return; }
+  read -r exp rexp has < <(jq -r '(.claudeAiOauth // {}) | [(.expiresAt // 0), (.refreshTokenExpiresAt // 0), (if ((.refreshToken // "") | length) > 0 then 1 else 0 end)] | @tsv' "$f" 2>/dev/null) || true
+  isnum "$exp" && isnum "$rexp" || { log "claude: unreadable credentials"; return; }
+  [[ $has == 1 ]] || has=0
+  now_ms=$((now * 1000))
+  if (( exp > now_ms + MARGIN_SEC * 1000 )); then
+    log "claude: token valid for $(( (exp - now_ms) / 60000 )) min"; (( has )) && note_expiry $((exp / 1000)); return
+  fi
+  (( has )) && (( rexp == 0 || rexp > now_ms )) || { log "claude: refresh token missing/expired; sign-in needed"; return; }
+  [[ -x $EXTRAS/bin/claude-auth-touch ]] || { log "claude: claude-auth-touch not found"; return; }
+  # Share the extras plugin's own lock + cooldown file so the two never both
+  # start Claude Code at once.
+  exec 9>"$EXTRAS_CACHE/claude-refresh.lock"
+  if ! flock -n 9; then log "claude: another refresh attempt holds the lock"; exec 9>&-; note_expiry $((exp / 1000)); return; fi
+  local lastms t=0 texp=0
+  lastms=$(jq -r '.attemptedAtMs // 0' "$EXTRAS_CACHE/claude-refresh-attempt.json" 2>/dev/null || echo 0)
+  isnum "$lastms" || lastms=0
+  read -r t texp 2>/dev/null <"$STATE_DIR/keepalive-claude"; isnum "$t" || t=0; isnum "$texp" || texp=0
+  if (( now_ms - lastms < COOLDOWN_SEC * 1000 && now_ms >= lastms )); then
+    # Same pre-expiry exemption as cooldown_ok, but only when the last attempt
+    # on record was ours (the extras wrapper may have made its own).
+    if ! (( lastms / 1000 == t && t < texp && now >= exp / 1000 )); then
+      log "claude: token lapsed; keep-alive in cooldown"; exec 9>&-; note_expiry $((exp / 1000)); return
+    fi
+  fi
+  printf '{"attemptedAtMs":%s}\n' "$now_ms" >"$EXTRAS_CACHE/claude-refresh-attempt.json"
+  stamp_attempt claude $((exp / 1000))
+  # An API key in the environment would make Claude Code skip its OAuth sign-in.
+  env -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN CLAUDE_AUTH_TOUCH_TIMEOUT_SEC=20 \
+    timeout -k 5 40 "$EXTRAS/bin/claude-auth-touch" </dev/null >/dev/null 2>&1
+  exec 9>&-
+  new=$(jq -r '.claudeAiOauth.expiresAt // 0' "$f" 2>/dev/null || echo 0)
+  isnum "$new" || new=0
+  if (( new > exp )); then log "claude: token renewed (valid $(( (new - $(date +%s%3N)) / 60000 )) min)"; note_expiry $((new / 1000))
+  else log "claude: keep-alive ran but token not renewed"; note_expiry $((exp / 1000)); fi
+}
+
+if [[ ${AGENT_USAGE_KEEPALIVE:-1} == 1 ]]; then
+  if $net_ok; then
+    keepalive_agy; keepalive_grok; keepalive_claude
+  else
+    # Offline renewal attempts would only burn each provider's cooldown.
+    log "keep-alive skipped: no network"
+  fi
+fi
+
+# --------------------------------------------------------------- collectors
+
+except=()
+while IFS= read -r id; do
+  [[ -n $id ]] && except+=(--except "$id")
+done < <(jq -r '[.. | objects | select(.id? == "omarchy.agents") | .providers? // {} | to_entries[] | select(.value.enabled == false) | .key] | unique[]' "$SHELL_JSON" 2>/dev/null)
+(( ${#except[@]} )) || except=(--except claude)
+
+flags=(); $force && flags=(--force)
+
+log "stock: omarchy-agent-usage-update ${flags[*]} ${except[*]}"
+omarchy-agent-usage-update "${flags[@]}" "${except[@]}" || log "stock: some collectors failed (previous records kept)"
+
+if [[ -f $EXTRAS/bin/update-all ]]; then
+  log "extras: update-all ${flags[*]}"
+  bash "$EXTRAS/bin/update-all" "${flags[@]}" || log "extras: update-all failed"
+fi
+
+# ------------------------------------------------------------ follow-up runs
+
+# One pending follow-up at a time (a follow-up run may schedule the next).
+schedule_followup() { # <seconds> <description>
+  command -v systemd-run >/dev/null || return 1
+  systemctl --user stop 'agent-usage-refresh-followup-*.timer' >/dev/null 2>&1
+  systemd-run --user --quiet --collect --unit="agent-usage-refresh-followup-$(date +%s%N)" --on-active="$1s" \
+    --timer-property=AccuracySec=5s --description="$2" \
+    "$HOME/.local/bin/agent-usage-refresh" 2>/dev/null
+}
+
+retry_file="$STATE_DIR/degraded-retries"
+boot=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo unknown)
+retry_scheduled=false
+if (( ${#degraded[@]} )); then
+  # Not stamping last-run keeps the delayed login run (OnStartupSec) from
+  # being skipped by the min-gap guard after this one.
+  read -r rboot n 2>/dev/null <"$retry_file"; isnum "${n:-}" || n=0
+  [[ ${rboot:-} == "$boot" ]] || n=0
+  n=$((n + 1)); printf '%s %s\n' "$boot" "$n" >"$retry_file"
+  if (( n <= MAX_RETRIES )) && schedule_followup "$RETRY_SEC" "Agent usage refresh retry (environment not ready)"; then
+    retry_scheduled=true
+    log "degraded run ($n/$MAX_RETRIES this boot): retry in ${RETRY_SEC}s; last-run not stamped"
+  else
+    log "degraded run ($n this boot): no more retries until the next timer tick"
+    # A sign-in that stays unreadable for a whole retry chain is gone, not late.
+    (( n >= MAX_RETRIES )) && rm -f "$STATE_DIR/seen-agy"
+  fi
+else
+  rm -f "$retry_file"
+  date +%s >"$STATE_DIR/last-run"
+fi
+
+# A token lapsing before the next 20-min tick would leave its bar "Limits
+# paused" until then (agy's lasts only ~1h). Schedule one extra run ~30 s
+# after the earliest expiry instead.
+if ! $retry_scheduled && (( next_expiry > 0 )); then
+  wait_s=$(( next_expiry - $(date +%s) + 30 ))
+  (( wait_s > 0 && wait_s <= MIN_GAP_SEC )) && wait_s=$(( MIN_GAP_SEC + 5 ))
+  if (( wait_s > MIN_GAP_SEC && wait_s < 1200 )) \
+     && schedule_followup "$wait_s" "Agent usage refresh after token expiry"; then
+    log "follow-up refresh scheduled in ${wait_s}s (token expiry at $(date -d @"$next_expiry" +%H:%M:%S))"
+  fi
+fi
+
+# Summary for the journal.
+USAGE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/agents/usage"
+for id in agy claude-enhanced grok; do
+  jq -r --arg id "$id" '"\($id): stale=\(.limitsStale // false) status=\"\(.usageStatusText // "")\" " + ([.limits[]? | "\(.label)=\((.percent*100*10|round)/10)%@\(.resetsAt)"] | join(" "))' \
+    "$USAGE_DIR/$id.json" 2>/dev/null || log "$id: record missing/invalid"
+done
+exit 0

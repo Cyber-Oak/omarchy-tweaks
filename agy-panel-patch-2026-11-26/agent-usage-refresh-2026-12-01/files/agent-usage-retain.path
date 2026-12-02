@@ -1,0 +1,11 @@
+[Unit]
+Description=Watch Omarchy agent usage records for last-good meter retention
+
+[Path]
+PathChanged=%h/.local/state/omarchy/agents/usage/agy.json
+PathChanged=%h/.local/state/omarchy/agents/usage/claude-enhanced.json
+PathChanged=%h/.local/state/omarchy/agents/usage/grok.json
+Unit=agent-usage-retain.service
+
+[Install]
+WantedBy=default.target

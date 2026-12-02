@@ -1,0 +1,8 @@
+[Unit]
+Description=Keep last-good Omarchy agent usage meters (agy, claude-enhanced, grok)
+Documentation=file://%h/.local/bin/agent-usage-retain
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/agent-usage-retain
+Nice=5
